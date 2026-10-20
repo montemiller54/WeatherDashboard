@@ -179,14 +179,27 @@
                 try {
                     const geocode = (typeof LocationService !== 'undefined') ? LocationService.getGeocode() : CONFIG.GEOCODE;
                     const [lat, lon] = geocode.split(',');
+                    // NBM (National Blend of Models) cloud cover is far less noisy than raw GFS.
+                    // CONUS only — any failure or missing hour falls back to the default model.
+                    const nbmCloudPromise = fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&hourly=cloud_cover&models=ncep_nbm_conus&timezone=auto`)
+                        .then(r => r.ok ? r.json() : null)
+                        .catch(() => null);
                     const response = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum&hourly=temperature_2m,precipitation_probability,cloud_cover,is_day,wind_speed_10m,wind_direction_10m&timezone=auto&wind_speed_unit=mph&temperature_unit=fahrenheit&precipitation_unit=inch`);
                     const result = await response.json();
+
+                    let cloudCoverValues = result.hourly.cloud_cover;
+                    const nbm = await nbmCloudPromise;
+                    if (nbm?.hourly?.time && nbm.hourly.cloud_cover) {
+                        const nbmByTime = {};
+                        nbm.hourly.time.forEach((t, i) => { nbmByTime[t] = nbm.hourly.cloud_cover[i]; });
+                        cloudCoverValues = result.hourly.time.map((t, i) => nbmByTime[t] ?? cloudCoverValues[i]);
+                    }
 
                     return {
                         timeValues: result.hourly.time,
                         tempFValues: result.hourly.temperature_2m,
                         probPrecipValues: result.hourly.precipitation_probability,
-                        cloudCoverValues: result.hourly.cloud_cover,
+                        cloudCoverValues,
                         isDayValues: result.hourly.is_day,
                         windSpeedValues: result.hourly.wind_speed_10m,
                         windDirectionValues: result.hourly.wind_direction_10m,
@@ -382,7 +395,7 @@
 
             const smoothedTempValues = movingAverage(tempFValues, 5);
             const smoothedPrecipValues = movingAverage(probPrecipValues, 7);  // 7-hour window smooths 3-hourly steps
-            const smoothedCloudCoverValues = movingAverage(cloudCoverValues, 3);  // Light smoothing for cloud cover
+            const smoothedCloudCoverValues = cloudCoverValues;  // NBM is already smooth — no averaging
             const smoothedWindSpeedValues = movingAverage(windSpeedValues, 5);  // Smooth wind speed
 
             // Dynamic temperature axis bounds so the plotted line fills the chart
