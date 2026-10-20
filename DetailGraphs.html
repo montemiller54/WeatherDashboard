@@ -382,7 +382,7 @@
 
             const smoothedTempValues = movingAverage(tempFValues, 5);
             const smoothedPrecipValues = movingAverage(probPrecipValues, 7);  // 7-hour window smooths 3-hourly steps
-            const smoothedCloudCoverValues = movingAverage(cloudCoverValues, 7);  // Wider window for cloud cover
+            const smoothedCloudCoverValues = movingAverage(cloudCoverValues, 3);  // Light smoothing for cloud cover
             const smoothedWindSpeedValues = movingAverage(windSpeedValues, 5);  // Smooth wind speed
 
             // Dynamic temperature axis bounds so the plotted line fills the chart
