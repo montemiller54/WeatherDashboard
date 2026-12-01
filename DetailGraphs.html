@@ -306,7 +306,8 @@
                 const dayShift = Math.floor(base / 2); // 0 = today has daytime, 1 = today's daytime has passed
 
                 for (let i = 0; i < 5; i++) {
-                    dailyPrecip[i] = (wu.qpf[i] || 0) + (wu.qpfSnow[i] || 0);
+                    // qpf already includes snow's liquid equivalent; qpfSnow is snow depth, so don't add it
+                    dailyPrecip[i] = wu.qpf[i] || 0;
 
                     const wuDayIdx = i - dayShift;
                     if (wuDayIdx < 0) {
@@ -375,7 +376,7 @@
                 `;
             }
 
-            // Apply 5-hour moving average for temperature smoothing
+            // Centered moving average (used for PoP and wind smoothing)
             function movingAverage(arr, windowSize) {
                 const result = [];
                 const halfWindow = Math.floor(windowSize / 2);
@@ -393,7 +394,7 @@
                 return result;
             }
 
-            const smoothedTempValues = movingAverage(tempFValues, 5);
+            const smoothedTempValues = tempFValues;  // Unsmoothed so the line matches the daily high/low headers
             const smoothedPrecipValues = movingAverage(probPrecipValues, 7);  // 7-hour window smooths 3-hourly steps
             const smoothedCloudCoverValues = cloudCoverValues;  // NBM is already smooth — no averaging
             const smoothedWindSpeedValues = movingAverage(windSpeedValues, 5);  // Smooth wind speed

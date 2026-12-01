@@ -165,7 +165,8 @@ document.addEventListener('DOMContentLoaded', async function () {
 
         for (let i = 0; i < 5; i++) {       // overwrite days 0-4
             // Precipitation: WU daily arrays are always today=0, no shift needed
-            dailyPrecip[i] = (wu.qpf[i] || 0) + (wu.qpfSnow[i] || 0);
+            // qpf already includes snow's liquid equivalent; qpfSnow is snow depth, so don't add it
+            dailyPrecip[i] = wu.qpf[i] || 0;
 
             // Map Open-Meteo day i to the correct WU daypart index
             const wuDayIdx = i - dayShift;
@@ -257,7 +258,7 @@ document.addEventListener('DOMContentLoaded', async function () {
     }
 
 
-    // Apply a 5-hour moving average to smooth the temperature data
+    // Centered moving average (used to smooth PoP's 6-hour steps)
     function movingAverage(arr, windowSize) {
         const result = [];
         const halfWindow = Math.floor(windowSize / 2);
@@ -275,7 +276,7 @@ document.addEventListener('DOMContentLoaded', async function () {
         return result;
     }
 
-    const smoothedTempValues = movingAverage(tempFValues, 5);  // 5-hour moving average
+    const smoothedTempValues = tempFValues;  // Unsmoothed so the line matches the daily high/low headers
     const smoothedPrecipValues = movingAverage(probPrecipValues, 7);  // 7-hour moving average
 
     // Dynamic temperature axis bounds so the plotted line fills the chart
@@ -295,7 +296,7 @@ document.addEventListener('DOMContentLoaded', async function () {
 
     const tempDataset = timeValues.map((ts, i) => ({
         x: ts,
-        y: smoothedTempValues[i]  // ← smoothed temperature values (°F)
+        y: smoothedTempValues[i]  // ← hourly temperature values (°F)
     }));
 
     const isdayDataset = timeValues.map((ts, i) => ({
