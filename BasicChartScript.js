@@ -364,8 +364,8 @@ document.addEventListener('DOMContentLoaded', async function () {
                 {
                     label: 'Chance of Precip',
                     data: precipDataset,
-                    backgroundColor: 'rgba(50, 50, 200, 0.4)',
-                    borderColor: 'rgba(50, 50, 200, 0.1)',
+                    backgroundColor: 'rgba(68, 136, 255, 0.4)',
+                    borderColor: 'rgba(68, 136, 255, 0.1)',
                     fill: true,
                     yAxisID: 'y-axis-2',
                     tension: 0.4,
@@ -444,7 +444,7 @@ document.addEventListener('DOMContentLoaded', async function () {
                     title: {
                         display: true,
                         text: 'Chance of Precip (%)',
-                        color: 'rgba(75, 75, 250, 1)',
+                        color: 'rgba(68, 136, 255, 1)',
                         font: {
                             size: axisTitleFontSize
                         }
@@ -453,7 +453,7 @@ document.addEventListener('DOMContentLoaded', async function () {
                         drawOnChartArea: false
                     },
                     ticks: {
-                        color: 'rgba(75, 75, 250, 1)',
+                        color: 'rgba(68, 136, 255, 1)',
                         stepSize: 20,
                         font: {
                             size: axisTickFontSize
