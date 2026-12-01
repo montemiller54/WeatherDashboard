@@ -93,9 +93,8 @@
             
             // Fetch rainfall history from PWS station (if available) or Visual Crossing
             async function getRainfallHistory() {
-                // Check if we have a known station ID for this location
-                const location = (typeof LocationService !== 'undefined') ? LocationService.getLocation() : null;
-                const stationId = location ? location.stationId : null;
+                // Check if we have a WU station for this location (typed-in station ID or the default)
+                const stationId = (typeof LocationService !== 'undefined') ? LocationService.getStationId() : null;
                 
                 // Try PWS data first if we have a station
                 if (stationId) {

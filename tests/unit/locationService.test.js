@@ -178,11 +178,18 @@ describe('clearLocation', () => {
 // getStationId()
 // ============================================================
 describe('getStationId', () => {
-    test('returns stationId from stored location', () => {
-        const stored = { zipCode: '50273', city: 'Winterset', state: 'IA', geocode: '41.33,-94.01', stationId: 'KIAEARLH10' };
+    test('returns stationId for a location set by station ID', () => {
+        const stored = { zipCode: null, city: 'Earlham', state: 'IA', geocode: '41.47,-94.03', stationId: 'KIAEARLH10' };
         localStorageMock.setItem(LocationService.STORAGE_KEY, JSON.stringify(stored));
         
         expect(LocationService.getStationId()).toBe('KIAEARLH10');
+    });
+
+    test('ignores a nearby station auto-picked for an older ZIP location', () => {
+        const stored = { zipCode: '68349', city: 'Elmwood', state: 'NE', geocode: '40.84,-96.29', stationId: 'KNEELMWO8', isDefault: false };
+        localStorageMock.setItem(LocationService.STORAGE_KEY, JSON.stringify(stored));
+        
+        expect(LocationService.getStationId()).toBeNull();
     });
 
     test('returns null when no stationId in stored location', () => {
@@ -433,33 +440,20 @@ describe('updateLocation', () => {
         expect(localStorageMock.setItem).toHaveBeenCalled();
     });
 
-    test('routes ZIP input through lookupZipCode + findNearbyStations', async () => {
-        // lookupZipCode
+    test('ZIP input saves the location with no WU station and no WU calls', async () => {
         fetch.mockResolvedValueOnce({
             ok: true,
             json: () => Promise.resolve({
                 places: [{ 'place name': 'Winterset', 'state abbreviation': 'IA', latitude: '41.33', longitude: '-94.01' }]
             })
         });
-        // findNearbyStations
-        fetch.mockResolvedValueOnce({
-            ok: true,
-            json: () => Promise.resolve({
-                location: { stationId: ['KIAEARLH10'], stationName: ['Earlham'] }
-            })
-        });
-        // Station validation
-        fetch.mockResolvedValueOnce({
-            ok: true,
-            json: () => Promise.resolve({
-                observations: [{ imperial: { temp: 65 } }]
-            })
-        });
 
         const result = await LocationService.updateLocation('50273', 'test-key');
         
         expect(result.zipCode).toBe('50273');
-        expect(result.stationId).toBe('KIAEARLH10');
+        expect(result.stationId).toBeNull();
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(fetch.mock.calls[0][0]).toContain('zippopotam.us');
     });
 
     test('returns null for invalid ZIP', async () => {
@@ -474,60 +468,5 @@ describe('updateLocation', () => {
 
         const result = await LocationService.updateLocation('INVALIDXXX', 'test-key');
         expect(result).toBeNull();
-    });
-
-    test('skips offline stations and picks next one', async () => {
-        // lookupZipCode
-        fetch.mockResolvedValueOnce({
-            ok: true,
-            json: () => Promise.resolve({
-                places: [{ 'place name': 'Elmwood', 'state abbreviation': 'NE', latitude: '40.84', longitude: '-96.29' }]
-            })
-        });
-        // findNearbyStations returns 2 stations
-        fetch.mockResolvedValueOnce({
-            ok: true,
-            json: () => Promise.resolve({
-                location: { stationId: ['OFFLINE1', 'KNEUNADI9'], stationName: ['Offline', 'Unadilla'] }
-            })
-        });
-        // First station validation — temp is null (offline)
-        fetch.mockResolvedValueOnce({
-            ok: true,
-            json: () => Promise.resolve({
-                observations: [{ imperial: { temp: null } }]
-            })
-        });
-        // Second station validation — has data
-        fetch.mockResolvedValueOnce({
-            ok: true,
-            json: () => Promise.resolve({
-                observations: [{ imperial: { temp: 56 } }]
-            })
-        });
-
-        const result = await LocationService.updateLocation('68349', 'test-key');
-        
-        expect(result.stationId).toBe('KNEUNADI9'); // skipped OFFLINE1
-    });
-
-    test('ZIP with no nearby stations sets stationId to null', async () => {
-        // lookupZipCode
-        fetch.mockResolvedValueOnce({
-            ok: true,
-            json: () => Promise.resolve({
-                places: [{ 'place name': 'Nowhere', 'state abbreviation': 'XX', latitude: '0', longitude: '0' }]
-            })
-        });
-        // findNearbyStations — empty response
-        fetch.mockResolvedValueOnce({
-            ok: true,
-            json: () => Promise.resolve({ location: {} })
-        });
-
-        const result = await LocationService.updateLocation('00001', 'test-key');
-        
-        expect(result.stationId).toBeNull();
-        expect(result.zipCode).toBe('00001');
     });
 });

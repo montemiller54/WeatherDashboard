@@ -7,6 +7,7 @@
     <script src="config.js"></script>
     <script src="locationService.js"></script>
     <script src="weatherApi.js"></script>
+    <script src="forecastData.js"></script>
     <style>
         * {
             margin: 0;
@@ -226,27 +227,9 @@
             </div>
         </div>
     </div>
+    <div id="almanac-attribution" style="margin-top: 60px; font-size: 14px; color: #888;"></div>
     
     <script>
-        // Convert 12-hour time string to minutes from midnight
-        function parseTimeToMinutes(timeStr) {
-            if (!timeStr || timeStr === 'No moonrise' || timeStr === 'No moonset') return null;
-            // Handle various formats: "1:46 PM", "01:46 PM", "1:46PM", etc.
-            const match = timeStr.match(/(\d{1,2}):(\d{2})\s*(AM|PM)/i);
-            if (!match) {
-                console.log('Failed to parse time:', timeStr);
-                return null;
-            }
-            let hours = parseInt(match[1]);
-            const minutes = parseInt(match[2]);
-            const period = match[3].toUpperCase();
-            if (period === 'PM' && hours !== 12) hours += 12;
-            if (period === 'AM' && hours === 12) hours = 0;
-            const totalMinutes = hours * 60 + minutes;
-            console.log(`Parsed "${timeStr}" -> hours=${hours}, minutes=${minutes}, total=${totalMinutes}`);
-            return totalMinutes;
-        }
-        
         // Convert minutes from midnight to angle (0 degrees = midnight/top, 180 = noon/bottom)
         function minutesToAngle(minutes) {
             // 1440 minutes in a day = 360 degrees
@@ -559,64 +542,59 @@
         // Kiosk: return to dashboard after 10 minutes
         setTimeout(function () { window.location.href = 'MainDashboard.html'; }, 10 * 60 * 1000);
 
-        // Fetch astronomy data
+        // "YYYY-MM-DDTHH:mm" → minutes after local midnight
+        function isoToMinutes(localIso) {
+            if (!localIso) return null;
+            return parseInt(localIso.slice(11, 13), 10) * 60 + parseInt(localIso.slice(14, 16), 10);
+        }
+
+        // Fetch astronomy data (WeatherKit, falling back to Open-Meteo sun times + calculated moon)
         async function loadAstronomyData() {
-            const apiKey = CONFIG.WORLD_WEATHER_API_KEY;
-            const zipCode = (typeof LocationService !== 'undefined') ? LocationService.getZipCode() : CONFIG.ZIP_CODE;
-            const queryParam = zipCode || ((typeof LocationService !== 'undefined') ? LocationService.getGeocode() : CONFIG.GEOCODE);
-            
             try {
-                const data = await WeatherApi.cachedFetchJson(
-                    `https://api.worldweatheronline.com/premium/v1/weather.ashx?key=${apiKey}&q=${queryParam}&format=json&num_of_days=1&tp=24`,
-                    `wwoAstro:${queryParam}:${WeatherApi.localDateString()}`,
-                    360
-                );
-                
-                const astronomy = data.data.weather[0].astronomy[0];
-                
+                const astro = await ForecastData.loadAstronomy();
+                ForecastData.renderAttribution(document.getElementById('almanac-attribution'), astro.attribution);
+
                 // Sun data
-                const sunrise = astronomy.sunrise;
-                const sunset = astronomy.sunset;
-                const sunriseMin = parseTimeToMinutes(sunrise);
-                const sunsetMin = parseTimeToMinutes(sunset);
-                
-                // Calculate twilight
-                const twilight = calculateTwilight(sunriseMin, sunsetMin);
-                
+                const sunrise = ForecastData.to12Hour(astro.sunrise);
+                const sunset = ForecastData.to12Hour(astro.sunset);
+                const sunriseMin = isoToMinutes(astro.sunrise);
+                const sunsetMin = isoToMinutes(astro.sunset);
+
+                // Civil twilight from WeatherKit; estimate it when the fallback doesn't provide it
+                const twilight = (astro.civilDawn && astro.civilDusk)
+                    ? { firstLight: isoToMinutes(astro.civilDawn), lastLight: isoToMinutes(astro.civilDusk) }
+                    : calculateTwilight(sunriseMin, sunsetMin);
+
                 // Calculate daylight hours
                 let daylightMinutes = sunsetMin - sunriseMin;
                 if (daylightMinutes < 0) daylightMinutes += 1440;
                 const daylightHours = Math.floor(daylightMinutes / 60);
                 const daylightMins = daylightMinutes % 60;
-                
-                // Moon data
-                const moonrise = astronomy.moonrise;
-                const moonset = astronomy.moonset;
-                const moonPhase = astronomy.moon_phase;
-                const moonIllumination = astronomy.moon_illumination;
-                const moonriseMin = parseTimeToMinutes(moonrise);
-                const moonsetMin = parseTimeToMinutes(moonset);
-                
-                console.log('Moonrise raw:', moonrise, '-> minutes:', moonriseMin);
-                console.log('Moonset raw:', moonset, '-> minutes:', moonsetMin);
-                
+
+                // Moon data (null rise/set = none today)
+                const moonriseMin = isoToMinutes(astro.moonrise);
+                const moonsetMin = isoToMinutes(astro.moonset);
+                const moonPhase = astro.moonPhaseName;
+                const moonIllumination = astro.illumination;
+                const noTime = (none) => (astro.moonTimesKnown ? none : '--');
+
                 // Update Sun display
                 document.getElementById('sunrise').textContent = formatTime(sunrise);
                 document.getElementById('sunset').textContent = formatTime(sunset);
                 document.getElementById('firstLight').textContent = minutesToTimeStr(twilight.firstLight);
                 document.getElementById('lastLight').textContent = minutesToTimeStr(twilight.lastLight);
                 document.getElementById('daylightHours').textContent = `${daylightHours}:${daylightMins.toString().padStart(2, '0')}`;
-                
+
                 // Update Moon display
-                document.getElementById('moonrise').textContent = moonrise === 'No moonrise' ? 'No rise' : formatTime(moonrise);
-                document.getElementById('moonset').textContent = moonset === 'No moonset' ? 'No set' : formatTime(moonset);
+                document.getElementById('moonrise').textContent = astro.moonrise ? formatTime(ForecastData.to12Hour(astro.moonrise)) : noTime('No rise');
+                document.getElementById('moonset').textContent = astro.moonset ? formatTime(ForecastData.to12Hour(astro.moonset)) : noTime('No set');
                 document.getElementById('phaseName').textContent = moonPhase;
                 document.getElementById('illumination').textContent = moonIllumination;
-                
+
                 // Draw the circles
                 drawSunCircle(sunriseMin, sunsetMin, twilight.firstLight, twilight.lastLight);
                 drawMoonCircle(moonriseMin, moonsetMin, moonIllumination, moonPhase);
-                
+
             } catch (error) {
                 console.error('Error fetching astronomy data:', error);
             }

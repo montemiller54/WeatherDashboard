@@ -9,8 +9,9 @@ const CONFIG = {
     // Weather.com API key (for PWS observations and forecasts)
     WEATHER_COM_API_KEY: "YOUR_WEATHER_COM_API_KEY",
 
-    // World Weather Online API key (for astronomy and feels-like data)
-    WORLD_WEATHER_API_KEY: "YOUR_WORLD_WEATHER_ONLINE_API_KEY",
+    // WeatherKit relay (AWS Lambda function URL). Leave empty to use Open-Meteo/NWS only.
+    // For local testing, run relay/local-server.js and use http://localhost:8787
+    WEATHER_RELAY_URL: "",
 
     // Visual Crossing API key (for historical climate normals)
     VISUAL_CROSSING_API_KEY: "YOUR_VISUAL_CROSSING_API_KEY",
@@ -19,8 +20,5 @@ const CONFIG = {
     STATION_ID: "KIAEARLH10", // Des Moines, IA
 
     // Location geocode (latitude, longitude)
-    GEOCODE: "41.47,-94.02", // Des Moines, IA
-
-    // Zip code for World Weather Online
-    ZIP_CODE: "50069" // Des Moines, IA
+    GEOCODE: "41.47,-94.02" // Des Moines, IA
 };

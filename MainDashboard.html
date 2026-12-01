@@ -26,6 +26,8 @@
     <script src="locationService.js"></script>
     <!-- Shared fetch/cache helpers -->
     <script src="weatherApi.js"></script>
+    <!-- Forecast data (WeatherKit relay with Open-Meteo/NWS fallback) -->
+    <script src="forecastData.js"></script>
     <!-- Include external script file -->
     <script src="BasicChartScript.js"></script>
 
@@ -84,6 +86,15 @@
             border: 0.2px solid #444;
             box-sizing: border-box;
             pointer-events: none;
+        }
+
+        .chart-attribution {
+            position: absolute;
+            right: 20px;
+            bottom: 2px;
+            font-family: Calibri, sans-serif;
+            font-size: 1.2vh;
+            color: #888;
         }
 
         /* Weather Alerts (NWS) - Ribbon, Icon, Dropdown */
@@ -702,12 +713,14 @@
             <div class="day-summary" id="day-summary-5"></div>
             <div class="day-summary" id="day-summary-6"></div>
             <div class="day-summary" id="day-summary-7"></div>
+            <div class="day-summary" id="day-summary-8"></div>
         </div>
     </div>
 
 
     <!-- Chart goes here -->
     <canvas id="myLineChart" width="800" height="400"></canvas>
+    <div id="chart-attribution" class="chart-attribution"></div>
 
 </div>
 
@@ -717,6 +730,13 @@
 
 <script type="text/javascript" src="https://www.gstatic.com/charts/loader.js"></script>
 <script type="text/babel">
+
+    // Degrees → 16-point compass label (e.g. 184 → "S")
+    function compassPoint(deg) {
+        if (deg == null || Number.isNaN(Number(deg))) return '';
+        const points = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
+        return points[Math.round((((Number(deg) % 360) + 360) % 360) / 22.5) % 16];
+    }
 
     class CurConditions extends React.Component {
         constructor(props) {
@@ -776,18 +796,24 @@
                 this.getOpenMeteoRainfall();
             }
 
-            // Fetch current conditions for background image (once on load)
+            // Current conditions (background, and values when there's no WU station) and sun times
             this.getCurrentConditions();
+            this.getSunTimes();
 
             // Fetch NWS alerts (watches/warnings/advisories)
             this.getNWSAlerts();
 
-            // Set up interval to refresh every 5 minutes (300000 ms)
+            // Refresh conditions every 10 minutes (keeps WU station calls well under its 1,500/day limit)
             this.refreshInterval = setInterval(() => {
                 this.getCurrWeatherValues();
+                this.getCurrentConditions();
                 if (!LocationService.getStationId()) {
                     this.getOpenMeteoRainfall();
                 }
+            }, 600000);
+
+            // NWS alerts have no daily limit; check every 5 minutes
+            this.alertsInterval = setInterval(() => {
                 this.getNWSAlerts();
             }, 300000);
 
@@ -801,6 +827,9 @@
             // Clean up intervals when component unmounts
             if (this.refreshInterval) {
                 clearInterval(this.refreshInterval);
+            }
+            if (this.alertsInterval) {
+                clearInterval(this.alertsInterval);
             }
             if (this.reloadInterval) {
                 clearInterval(this.reloadInterval);
@@ -1005,112 +1034,46 @@
                 });
         }
 
-        // Fetch real-time current conditions for background image (runs once on page load)
+        // Current conditions from WeatherKit (Open-Meteo fallback): sets the background, and the
+        // temp/feels-like/humidity/wind values for locations without a WU station
         getCurrentConditions() {
-            // Use World Weather Online API since it doesn't have CORS issues
-            const queryParam = LocationService.getZipCode() || LocationService.getGeocode();
-            fetch(`https://api.worldweatheronline.com/premium/v1/weather.ashx?q=${queryParam}&num_of_days=1&key=${CONFIG.WORLD_WEATHER_API_KEY}&format=json`)
-                .then(res => {
-                    if (!res.ok) {
-                        throw new Error(`WWO conditions API error: ${res.status}`);
+            ForecastData.loadCurrent()
+                .then((cur) => {
+                    this.lastModelCurrent = cur;
+                    this.setState({ currentIconCode: cur.iconCode, isDay: cur.isDay });
+                    this.updateBackground(cur.iconCode, cur.isDay);
+                    if (!LocationService.getStationId() || this.stationUnavailable) {
+                        this.applyModelCurrent(cur);
                     }
-                    return res.json();
                 })
-                .then(
-                    (result) => {
-                        if (!result || !result.data || !result.data.current_condition) {
-                            console.warn("No current conditions data available");
-                            return;
-                        }
-                        const current = result.data.current_condition[0];
-                        const wwoCode = parseInt(current.weatherCode);
-                        
-                        // Map WWO weather codes to TWC icon codes
-                        // WWO codes: https://www.worldweatheronline.com/developer/api/docs/weather-icons.aspx
-                        const wwoToTwcIcon = {
-                            113: 32, // Sunny/Clear
-                            116: 30, // Partly cloudy
-                            119: 26, // Cloudy
-                            122: 26, // Overcast
-                            143: 20, // Mist
-                            176: 39, // Patchy rain
-                            179: 41, // Patchy snow
-                            182: 18, // Patchy sleet
-                            185: 8,  // Patchy freezing drizzle
-                            200: 47, // Thundery outbreaks
-                            227: 15, // Blowing snow
-                            230: 16, // Blizzard
-                            248: 20, // Fog
-                            260: 20, // Freezing fog
-                            263: 9,  // Patchy light drizzle
-                            266: 9,  // Light drizzle
-                            281: 8,  // Freezing drizzle
-                            284: 10, // Heavy freezing drizzle
-                            293: 11, // Patchy light rain
-                            296: 11, // Light rain
-                            299: 12, // Moderate rain at times
-                            302: 12, // Moderate rain
-                            305: 40, // Heavy rain at times
-                            308: 40, // Heavy rain
-                            311: 10, // Light freezing rain
-                            314: 10, // Moderate/heavy freezing rain
-                            317: 18, // Light sleet
-                            320: 18, // Moderate/heavy sleet
-                            323: 13, // Patchy light snow
-                            326: 13, // Light snow
-                            329: 14, // Patchy moderate snow
-                            332: 14, // Moderate snow
-                            335: 16, // Patchy heavy snow
-                            338: 16, // Heavy snow
-                            350: 18, // Ice pellets
-                            353: 39, // Light rain shower
-                            356: 40, // Moderate/heavy rain shower
-                            359: 40, // Torrential rain shower
-                            362: 18, // Light sleet showers
-                            365: 18, // Moderate/heavy sleet showers
-                            368: 41, // Light snow showers
-                            371: 42, // Moderate/heavy snow showers
-                            374: 18, // Light showers of ice pellets
-                            377: 18, // Moderate/heavy ice pellet showers
-                            386: 47, // Patchy light rain with thunder
-                            389: 47, // Moderate/heavy rain with thunder
-                            392: 47, // Patchy light snow with thunder
-                            395: 47, // Moderate/heavy snow with thunder
-                        };
-                        
-                        const iconCode = wwoToTwcIcon[wwoCode] || 30; // Default to partly cloudy
-                        
-                        // Determine day/night from astronomy data
-                        const astronomy = result.data.weather[0].astronomy[0];
-                        const now = new Date();
-                        const currentHour = now.getHours();
-                        const currentMin = now.getMinutes();
-                        
-                        // Parse sunrise/sunset times (format: "07:15 AM")
-                        const parseTime = (timeStr) => {
-                            const match = timeStr.match(/(\d+):(\d+)\s*(AM|PM)/i);
-                            if (!match) return 0;
-                            let hour = parseInt(match[1]);
-                            const min = parseInt(match[2]);
-                            const period = match[3].toUpperCase();
-                            if (period === 'PM' && hour !== 12) hour += 12;
-                            if (period === 'AM' && hour === 12) hour = 0;
-                            return hour * 60 + min;
-                        };
-                        
-                        const sunriseMin = parseTime(astronomy.sunrise);
-                        const sunsetMin = parseTime(astronomy.sunset);
-                        const currentTotalMin = currentHour * 60 + currentMin;
-                        
-                        const isDay = currentTotalMin >= sunriseMin && currentTotalMin < sunsetMin;
-                        
-                        this.setState({ currentIconCode: iconCode, isDay: isDay });
-                        this.updateBackground(iconCode, isDay);
-                    }
-                )
                 .catch((error) => {
                     console.error("Error fetching current conditions:", error);
-                    // Use default background on error
+                    this.setState({ isLoaded: true });
+                });
+        }
+
+        applyModelCurrent(cur) {
+            this.setState({
+                isLoaded: true,
+                temp: Math.round(cur.tempF),
+                FeelsLikeTemp: Math.round(cur.feelsLikeF),
+                humidity: Math.round(cur.humidity),
+                WindSpeed: Math.round(cur.windMph),
+                WindDirDegrees: cur.windDir,
+                WindDirShort: compassPoint(cur.windDir)
+            });
+        }
+
+        // Today's sunrise/sunset in the "07:23 AM" format the almanac card displays
+        getSunTimes() {
+            ForecastData.loadAstronomy()
+                .then((astro) => {
+                    const sunrise = ForecastData.to12Hour(astro.sunrise);
+                    const sunset = ForecastData.to12Hour(astro.sunset);
+                    if (sunrise && sunset) this.setState({ SunriseTime: sunrise, SunsetTime: sunset });
+                })
+                .catch((error) => {
+                    console.error("Error fetching sunrise/sunset:", error);
                 });
         }
 
@@ -1153,11 +1116,10 @@
             }
         }
 
+        // Values from the user's WU station, when one is set; otherwise getCurrentConditions supplies them
         getCurrWeatherValues() {
             const stationId = LocationService.getStationId();
-            const geocode = LocationService.getGeocode();
-            const queryParam = LocationService.getZipCode() || LocationService.getGeocode();
-            
+
             if (stationId) {
                 fetch(`https://api.weather.com/v2/pws/observations/current?stationId=${stationId}&format=json&units=e&apiKey=${CONFIG.WEATHER_COM_API_KEY}`)
                     .then(res => {
@@ -1166,31 +1128,32 @@
                         }
                         return res.json();
                     })
-                    .then(
-                        (result) => {
-                            if (result && result.observations && result.observations[0]) {
-                                const obs = result.observations[0];
-                                this.setState({
-                                    isLoaded: true,
-                                    temp: obs.imperial.temp,
-                                    WindSpeed: obs.imperial.windSpeed,
-                                    WindDirDegrees: obs.winddir,
-                                    Rainfall: obs.imperial.precipTotal,
-                                    humidity: obs.humidity
-                                });
-                            } else {
-                                console.warn("PWS data not available for station:", stationId);
-                                this.setState({ isLoaded: true });
-                            }
+                    .then((result) => {
+                        const obs = result && result.observations && result.observations[0];
+                        if (!obs || obs.imperial.temp == null) {
+                            throw new Error(`PWS data not available for station ${stationId}`);
                         }
-                    )
+                        const t = obs.imperial.temp;
+                        // Same rule WU uses for "feels like": heat index when hot, wind chill when cold
+                        const feelsLike = t >= 80 ? obs.imperial.heatIndex : (t <= 50 ? obs.imperial.windChill : t);
+                        this.stationUnavailable = false;
+                        this.setState({
+                            isLoaded: true,
+                            temp: t,
+                            FeelsLikeTemp: feelsLike != null ? feelsLike : t,
+                            WindSpeed: obs.imperial.windSpeed,
+                            WindDirDegrees: obs.winddir,
+                            WindDirShort: compassPoint(obs.winddir),
+                            Rainfall: obs.imperial.precipTotal,
+                            humidity: obs.humidity
+                        });
+                    })
                     .catch((error) => {
-                        console.error("Error fetching PWS data:", error);
+                        console.error("Error fetching PWS data → using forecast-model conditions:", error);
+                        this.stationUnavailable = true;
+                        if (this.lastModelCurrent) this.applyModelCurrent(this.lastModelCurrent);
                         this.setState({ isLoaded: true });
                     });
-            } else {
-                console.warn("No PWS station available for this location");
-                this.setState({ isLoaded: true });
             }
 
             // Try to get high/low from chart data; listener attached first so the ready event can't be missed
@@ -1205,43 +1168,6 @@
             };
             window.addEventListener('chartDataReady', applyChartData, { once: true });
             applyChartData();
-
-
-            fetch(`https://api.worldweatheronline.com/premium/v1/weather.ashx?q=${queryParam}&num_of_days=3&key=${CONFIG.WORLD_WEATHER_API_KEY}&format=json`)
-                .then(res => {
-                    if (!res.ok) {
-                        throw new Error(`WWO API error: ${res.status}`);
-                    }
-                    return res.json();
-                })
-                .then(
-                    (result) => {
-                        if (result && result.data && result.data.current_condition && result.data.current_condition[0]) {
-                            const wwo = result.data.current_condition[0];
-                            const weather0 = result.data.weather && result.data.weather[0];
-                            const astro = (weather0 && weather0.astronomy && weather0.astronomy[0]) || {};
-                            this.setState(prev => ({
-                                isLoaded: true,
-                                FeelsLikeTemp: wwo.FeelsLikeF,
-                                WindDirShort: wwo.winddir16Point,
-                                // Fall back to WWO for any PWS value that is missing or zero
-                                temp:           (prev.temp == null)                             ? wwo.temp_F                    : prev.temp,
-                                WindSpeed:      (prev.WindSpeed == null || prev.WindSpeed == 0)  ? wwo.windspeedMiles             : prev.WindSpeed,
-                                WindDirDegrees: (prev.WindDirDegrees == null)                   ? wwo.winddirDegree              : prev.WindDirDegrees,
-                                humidity:       (prev.humidity == null)                         ? wwo.humidity                   : prev.humidity,
-                                Rainfall:       (prev.Rainfall == null)                         ? '0'                            : prev.Rainfall,
-                                SunriseTime: astro.sunrise || prev.SunriseTime,
-                                SunsetTime: astro.sunset || prev.SunsetTime,
-                                MoonphaseText: astro.sunrise || prev.MoonphaseText,
-                                MoonIllumination: astro.moon_illumination || prev.MoonIllumination
-                            }));
-                        }
-                    }
-                )
-                .catch((error) => {
-                    console.error("Error fetching WWO data:", error);
-                });
-
         }
 
         // ============================================================

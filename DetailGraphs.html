@@ -21,6 +21,10 @@
     <script src="config.js"></script>
     <!-- Include location service -->
     <script src="locationService.js"></script>
+    <!-- Shared fetch/cache helpers -->
+    <script src="weatherApi.js"></script>
+    <!-- Forecast data (WeatherKit relay with Open-Meteo/NWS fallback) -->
+    <script src="forecastData.js"></script>
 
     <style>
         * {
@@ -97,6 +101,14 @@
             padding: 5px 0;
             text-align: left;
         }
+
+        .chart-attribution {
+            flex-shrink: 0;
+            text-align: right;
+            padding: 0 40px 0 0;
+            font-size: 12px;
+            color: #888;
+        }
     </style>
 </head>
 
@@ -112,6 +124,7 @@
                 <div class="day-summary" id="day-summary-5"></div>
                 <div class="day-summary" id="day-summary-6"></div>
                 <div class="day-summary" id="day-summary-7"></div>
+                <div class="day-summary" id="day-summary-8"></div>
             </div>
         </div>
 
@@ -135,6 +148,8 @@
                 <canvas id="windChart"></canvas>
             </div>
         </div>
+
+        <div id="chart-attribution" class="chart-attribution"></div>
     </div>
 
     <script>
@@ -142,190 +157,9 @@
         setTimeout(function () { window.location.href = 'MainDashboard.html'; }, 10 * 60 * 1000);
 
         document.addEventListener('DOMContentLoaded', async function () {
-            // WMO weather code to TWC icon code mapping
-            const wmoToTwcIcon = {
-                0: 32,   // Clear sky → Sunny
-                1: 34,   // Mainly clear → Mostly Sunny
-                2: 30,   // Partly cloudy → Partly Cloudy
-                3: 26,   // Overcast → Cloudy
-                45: 20,  // Fog → Fog
-                48: 20,  // Depositing rime fog → Fog
-                51: 9,   // Light drizzle → Drizzle
-                53: 9,   // Moderate drizzle → Drizzle
-                55: 9,   // Dense drizzle → Drizzle
-                56: 8,   // Light freezing drizzle → Freezing Drizzle
-                57: 8,   // Dense freezing drizzle → Freezing Drizzle
-                61: 11,  // Slight rain → Light Rain
-                63: 12,  // Moderate rain → Rain
-                65: 40,  // Heavy rain → Heavy Rain
-                66: 10,  // Light freezing rain → Freezing Rain
-                67: 10,  // Heavy freezing rain → Freezing Rain
-                71: 13,  // Slight snow → Light Snow
-                73: 14,  // Moderate snow → Snow
-                75: 16,  // Heavy snow → Heavy Snow
-                77: 18,  // Snow grains → Sleet
-                80: 39,  // Slight rain showers → Scattered Showers
-                81: 39,  // Moderate rain showers → Scattered Showers
-                82: 40,  // Violent rain showers → Heavy Rain
-                85: 41,  // Slight snow showers → Snow Showers
-                86: 42,  // Heavy snow showers → Heavy Snow
-                95: 47,  // Thunderstorm → Scattered Thunderstorms
-                96: 47,  // Thunderstorm with slight hail → Thunderstorms
-                99: 47   // Thunderstorm with heavy hail → Thunderstorms
-            };
-
-            // Fetch data from Open-Meteo (base data)
-            async function getWeatherData() {
-                try {
-                    const geocode = (typeof LocationService !== 'undefined') ? LocationService.getGeocode() : CONFIG.GEOCODE;
-                    const [lat, lon] = geocode.split(',');
-                    // NBM (National Blend of Models) cloud cover is far less noisy than raw GFS.
-                    // CONUS only — any failure or missing hour falls back to the default model.
-                    const nbmCloudPromise = fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&hourly=cloud_cover&models=ncep_nbm_conus&timezone=auto`)
-                        .then(r => r.ok ? r.json() : null)
-                        .catch(() => null);
-                    const response = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum&hourly=temperature_2m,precipitation_probability,cloud_cover,is_day,wind_speed_10m,wind_direction_10m&timezone=auto&wind_speed_unit=mph&temperature_unit=fahrenheit&precipitation_unit=inch`);
-                    const result = await response.json();
-
-                    let cloudCoverValues = result.hourly.cloud_cover;
-                    const nbm = await nbmCloudPromise;
-                    if (nbm?.hourly?.time && nbm.hourly.cloud_cover) {
-                        const nbmByTime = {};
-                        nbm.hourly.time.forEach((t, i) => { nbmByTime[t] = nbm.hourly.cloud_cover[i]; });
-                        cloudCoverValues = result.hourly.time.map((t, i) => nbmByTime[t] ?? cloudCoverValues[i]);
-                    }
-
-                    return {
-                        timeValues: result.hourly.time,
-                        tempFValues: result.hourly.temperature_2m,
-                        probPrecipValues: result.hourly.precipitation_probability,
-                        cloudCoverValues,
-                        isDayValues: result.hourly.is_day,
-                        windSpeedValues: result.hourly.wind_speed_10m,
-                        windDirectionValues: result.hourly.wind_direction_10m,
-                        dailyMax: result.daily.temperature_2m_max,
-                        dailyMin: result.daily.temperature_2m_min,
-                        dailyPrecip: result.daily.precipitation_sum,
-                        dailyTime: result.daily.time,
-                        weatherCodes: result.daily.weather_code
-                    };
-                } catch (error) {
-                    console.error("Error fetching weather data:", error);
-                }
-            }
-
-            let { timeValues, tempFValues, probPrecipValues, cloudCoverValues, isDayValues, windSpeedValues, windDirectionValues, dailyMax, dailyMin, dailyPrecip, dailyTime, weatherCodes } = await getWeatherData();
-
-            /* ──────────────────────────────────────────────────────────── */
-            /* NWS overlay – replace temp, PoP, wind with MOS-corrected   */
-            /* forecasts from api.weather.gov (US only, no key required)  */
-            /* ──────────────────────────────────────────────────────────── */
-            try {
-                const geocodeNWS = (typeof LocationService !== 'undefined') ? LocationService.getGeocode() : CONFIG.GEOCODE;
-                const [nwsLat, nwsLon] = geocodeNWS.split(',');
-
-                // Step 1: resolve lat/lon to NWS grid point
-                const pointsResp = await fetch(`https://api.weather.gov/points/${nwsLat},${nwsLon}`);
-                const pointsData = await pointsResp.json();
-                const hourlyUrl  = pointsData.properties.forecastHourly;
-
-                // Step 2: fetch hourly forecast
-                const hourlyResp = await fetch(hourlyUrl);
-                const hourlyData = await hourlyResp.json();
-                const periods    = hourlyData.properties.periods;
-
-                // Wind direction compass → degrees
-                const dirMap = {N:0,NNE:22.5,NE:45,ENE:67.5,E:90,ESE:112.5,SE:135,SSE:157.5,
-                                S:180,SSW:202.5,SW:225,WSW:247.5,W:270,WNW:292.5,NW:315,NNW:337.5};
-
-                // Build lookup keyed by "YYYY-MM-DDTHH:00" (matches Open-Meteo's local-time format)
-                const nwsMap = {};
-                for (const period of periods) {
-                    const hourKey = period.startTime.substring(0, 16); // trim offset
-                    // Wind speed: "15 mph" or "10 to 15 mph" → average
-                    const windNums = (period.windSpeed || '').match(/\d+/g) || [];
-                    const windSpd  = windNums.length > 1
-                        ? (parseInt(windNums[0]) + parseInt(windNums[1])) / 2
-                        : (windNums[0] ? parseInt(windNums[0]) : 0);
-                    nwsMap[hourKey] = {
-                        temp:    period.temperature,
-                        pop:     period.probabilityOfPrecipitation?.value ?? 0,
-                        windSpd: windSpd,
-                        windDir: dirMap[period.windDirection] ?? 0
-                    };
-                }
-
-                // Overwrite Open-Meteo values where NWS has data
-                for (let i = 0; i < timeValues.length; i++) {
-                    if (nwsMap[timeValues[i]]) {
-                        tempFValues[i]         = nwsMap[timeValues[i]].temp;
-                        probPrecipValues[i]    = nwsMap[timeValues[i]].pop;
-                        windSpeedValues[i]     = nwsMap[timeValues[i]].windSpd;
-                        windDirectionValues[i] = nwsMap[timeValues[i]].windDir;
-                    }
-                }
-            } catch (err) {
-                console.error('NWS overlay failed → keeping Open-Meteo data', err);
-            }
-            /* ──────────────────────────────────────────────────────────── */
-
-            // Calculate daily highs/lows from actual hourly data
-            // This ensures headers match the plotted temperature line
-            // Group hourly temps by weather day (5am-to-5am).
-            // Hours 0-4 (midnight–4am) belong to the previous calendar day.
-            const dailyTemps = {};
-            for (let i = 0; i < timeValues.length; i++) {
-                const ts = luxon.DateTime.fromISO(timeValues[i]);
-                const weatherDay = ts.hour < 5
-                    ? ts.minus({ days: 1 }).toISODate()
-                    : ts.toISODate();
-                if (!dailyTemps[weatherDay]) {
-                    dailyTemps[weatherDay] = [];
-                }
-                dailyTemps[weatherDay].push(tempFValues[i]);
-            }
-            
-            for (let i = 0; i < dailyTime.length; i++) {
-                const dateKey = dailyTime[i];
-                if (dailyTemps[dateKey] && dailyTemps[dateKey].length > 0) {
-                    dailyMax[i] = Math.max(...dailyTemps[dateKey]);
-                    dailyMin[i] = Math.min(...dailyTemps[dateKey]);
-                }
-            }
-
-            // Fetch Weather Underground for icons and precipitation (days 0-4)
-            const geocodeForWU = (typeof LocationService !== 'undefined') ? LocationService.getGeocode() : CONFIG.GEOCODE;
-            const wuURL = `https://api.weather.com/v3/wx/forecast/daily/5day?geocode=${geocodeForWU}&units=e&language=en-US&format=json&apiKey=${CONFIG.WEATHER_COM_API_KEY}`;
-
-            try {
-                const wu = await fetch(wuURL).then(r => r.json());
-
-                const daypart = wu.daypart[0];
-                const firstDayIdx = daypart.dayOrNight.findIndex(flag => flag === "D");
-                const base = firstDayIdx >= 0 ? firstDayIdx : 0;
-                const dayShift = Math.floor(base / 2); // 0 = today has daytime, 1 = today's daytime has passed
-
-                for (let i = 0; i < 5; i++) {
-                    // qpf already includes snow's liquid equivalent; qpfSnow is snow depth, so don't add it
-                    dailyPrecip[i] = wu.qpf[i] || 0;
-
-                    const wuDayIdx = i - dayShift;
-                    if (wuDayIdx < 0) {
-                        // Today's daytime has already passed — WU has no daytime icon for it.
-                        // Convert Open-Meteo's WMO code to a TWC code so the header
-                        // renderer (which assumes days 0–4 are TWC codes) is correct.
-                        const wmoCode = weatherCodes[i];
-                        weatherCodes[i] = wmoToTwcIcon[wmoCode] ?? 34;
-                        continue;
-                    }
-                    const dIndex = base + 2 * wuDayIdx;
-                    let iconCode = daypart.iconCode[dIndex];
-                    if (iconCode == null) iconCode = 34;
-                    weatherCodes[i] = iconCode;
-                }
-            } catch (err) {
-                console.error('Weather.com fetch failed', err);
-            }
+            const forecast = await ForecastData.load();
+            const { timeValues, tempFValues, probPrecipValues, cloudCoverValues, isDayValues, windSpeedValues, windDirectionValues, dailyMax, dailyMin, dailyPrecip, dailyTime, iconCodes } = forecast;
+            ForecastData.renderAttribution(document.getElementById('chart-attribution'), forecast.attribution);
 
             // Populate day summaries
             const daySummaries = document.querySelectorAll('.day-summary');
@@ -337,13 +171,8 @@
                 const precipRaw = dailyPrecip[i];
                 const precip = precipRaw === 0 ? '0' : precipRaw.toFixed(2);
 
-                let iconCode;
-                if (i < 5) {
-                    iconCode = weatherCodes[i];
-                } else {
-                    const wmoCode = weatherCodes[i];
-                    iconCode = wmoToTwcIcon[wmoCode] || 34;
-                }
+                // TWC icon codes for every day (Weather.com for days 0-4, WeatherKit or Open-Meteo after)
+                let iconCode = iconCodes[i] ?? 34;
                 
                 // Fallback for missing icon files - map to similar icons that exist.
                 // Codes 1 & 2 have no file → use 4/3. Code 45 → 47.
@@ -376,33 +205,10 @@
                 `;
             }
 
-            // Centered moving average (used for PoP and wind smoothing)
-            function movingAverage(arr, windowSize) {
-                const result = [];
-                const halfWindow = Math.floor(windowSize / 2);
-                for (let i = 0; i < arr.length; i++) {
-                    let sum = 0;
-                    let count = 0;
-                    for (let j = i - halfWindow; j <= i + halfWindow; j++) {
-                        if (j >= 0 && j < arr.length && arr[j] != null) {
-                            sum += arr[j];
-                            count++;
-                        }
-                    }
-                    result.push(count > 0 ? sum / count : arr[i]);
-                }
-                return result;
-            }
-
-            const smoothedTempValues = tempFValues;  // Unsmoothed so the line matches the daily high/low headers
-            const smoothedPrecipValues = movingAverage(probPrecipValues, 7);  // 7-hour window smooths 3-hourly steps
-            const smoothedCloudCoverValues = cloudCoverValues;  // NBM is already smooth — no averaging
-            const smoothedWindSpeedValues = movingAverage(windSpeedValues, 5);  // Smooth wind speed
-
             // Dynamic temperature axis bounds so the plotted line fills the chart
             // area instead of being squashed by the 32° freezing-line annotation.
             // Round outward to the nearest 10° to keep tick spacing clean.
-            const validTemps = smoothedTempValues.filter(v => v != null && !Number.isNaN(v));
+            const validTemps = tempFValues.filter(v => v != null && !Number.isNaN(v));
             const tempMinRaw = Math.min(...validTemps);
             const tempMaxRaw = Math.max(...validTemps);
             const tempAxisMin = Math.floor(tempMinRaw / 10) * 10;
@@ -411,7 +217,7 @@
             // Prepare datasets
             const tempDataset = timeValues.map((ts, i) => ({
                 x: ts,
-                y: smoothedTempValues[i]
+                y: tempFValues[i]
             }));
 
             const isdayDataset = timeValues.map((ts, i) => ({
@@ -419,29 +225,27 @@
                 y: isDayValues[i]
             }));
 
-            // Prepare precipitation probability dataset (smoothed)
+            // Hourly PoP, cloud cover and wind are plotted unsmoothed
             const precipDataset = timeValues.map((ts, i) => ({
                 x: ts,
-                y: smoothedPrecipValues[i]
+                y: probPrecipValues[i]
             }));
 
-            // Prepare cloud cover dataset (smoothed)
             const cloudCoverDataset = timeValues.map((ts, i) => ({
                 x: ts,
-                y: smoothedCloudCoverValues[i]
+                y: cloudCoverValues[i]
             }));
 
-            // Prepare wind speed dataset (smoothed)
             const windSpeedDataset = timeValues.map((ts, i) => ({
                 x: ts,
-                y: smoothedWindSpeedValues[i]
+                y: windSpeedValues[i]
             }));
 
             // Prepare wind direction data for arrows (every 4 hours)
             const windArrowData = timeValues
                 .map((ts, i) => ({
                     x: ts,
-                    y: smoothedWindSpeedValues[i],
+                    y: windSpeedValues[i],
                     direction: windDirectionValues[i]
                 }))
                 .filter((_, i) => i % 4 === 0);  // Every 4 hours
