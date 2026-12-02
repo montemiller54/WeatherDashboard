@@ -20,6 +20,18 @@ const WeatherApi = {
      * @param {number} ttlMinutes  how long a cached entry stays fresh
      */
     async cachedFetchJson(url, cacheKey, ttlMinutes) {
+        return this.cachedValue(cacheKey, ttlMinutes, async () => {
+            const res = await fetch(url);
+            if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
+            return res.json();
+        });
+    },
+
+    /**
+     * Return a cached value, or compute it with producer() and cache the result.
+     * Use for large responses where only a small extract should be stored.
+     */
+    async cachedValue(cacheKey, ttlMinutes, producer) {
         const storageKey = this.CACHE_PREFIX + cacheKey;
         try {
             const raw = localStorage.getItem(storageKey);
@@ -30,12 +42,10 @@ const WeatherApi = {
                 }
             }
         } catch (e) {
-            // corrupted cache entry — fall through to refetch
+            // corrupted cache entry — fall through to recompute
         }
 
-        const res = await fetch(url);
-        if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
-        const data = await res.json();
+        const data = await producer();
 
         try {
             localStorage.setItem(storageKey, JSON.stringify({ t: Date.now(), d: data }));

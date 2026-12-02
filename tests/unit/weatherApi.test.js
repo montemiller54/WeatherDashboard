@@ -114,6 +114,21 @@ describe('cachedFetchJson', () => {
     });
 });
 
+describe('cachedValue', () => {
+    test('caches the producer result and reuses it within the TTL', async () => {
+        const producer = jest.fn().mockResolvedValue({ small: 1 });
+        expect(await WeatherApi.cachedValue('k1', 10, producer)).toEqual({ small: 1 });
+        expect(await WeatherApi.cachedValue('k1', 10, producer)).toEqual({ small: 1 });
+        expect(producer).toHaveBeenCalledTimes(1);
+    });
+
+    test('does not cache a failed producer', async () => {
+        const producer = jest.fn().mockRejectedValueOnce(new Error('down')).mockResolvedValueOnce(42);
+        await expect(WeatherApi.cachedValue('k2', 10, producer)).rejects.toThrow('down');
+        expect(await WeatherApi.cachedValue('k2', 10, producer)).toBe(42);
+    });
+});
+
 describe('pruneCache', () => {
     test('removes expired and corrupted wxcache entries, keeps fresh and foreign keys', () => {
         const now = Date.now();

@@ -10,7 +10,7 @@ document.addEventListener('DOMContentLoaded', async function () {
     const axisTickFontSize = Math.max(10, Math.min(14, 14 * fontScaleFactor * 0.5));
 
     const forecast = await ForecastData.load();
-    const { timeValues, tempFValues, probPrecipValues, isDayValues, dailyMax, dailyMin, dailyPrecip, dailyTime, iconCodes } = forecast;
+    const { timeValues, tempFValues, probPrecipValues, precipTypes, isDayValues, dailyMax, dailyMin, dailyPrecip, dailyTime, iconCodes } = forecast;
     ForecastData.renderAttribution(document.getElementById('chart-attribution'), forecast.attribution);
 
     // Export daily data globally so other components can use it
@@ -82,7 +82,7 @@ document.addEventListener('DOMContentLoaded', async function () {
     // Convert data into { x, y } pairs
     const precipDataset = timeValues.map((ts, i) => ({
         x: ts,
-        y: probPrecipValues[i]  // hourly chance of precip (%), unsmoothed
+        y: probPrecipValues[i]  // hourly chance of precip (%): Apple timing scaled to NWS/NBM likelihood
     }));
 
     const tempDataset = timeValues.map((ts, i) => ({
@@ -158,6 +158,11 @@ document.addEventListener('DOMContentLoaded', async function () {
                     data: precipDataset,
                     backgroundColor: 'rgba(68, 136, 255, 0.4)',
                     borderColor: 'rgba(68, 136, 255, 0.1)',
+                    // Rain blue, snow purple, mixed blue-purple
+                    segment: {
+                        backgroundColor: c => ForecastData.precipColor(precipTypes[c.p1DataIndex], 0.4),
+                        borderColor: c => ForecastData.precipColor(precipTypes[c.p1DataIndex], 0.1)
+                    },
                     fill: true,
                     yAxisID: 'y-axis-2',
                     tension: 0.4,

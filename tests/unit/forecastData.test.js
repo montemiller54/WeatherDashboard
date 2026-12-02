@@ -112,7 +112,7 @@ describe('load (WeatherKit path)', () => {
 
         fetch.mockClear();
         await ForecastData.load();
-        expect(fetch).not.toHaveBeenCalled();
+        expect(fetch.mock.calls.some(([u]) => u.startsWith('https://relay.example'))).toBe(false);
         const keys = [];
         for (let i = 0; i < localStorage.length; i++) keys.push(localStorage.key(i));
         expect(keys).toContain(`wxcache:wk:forecast:41.47,-94.02:${WeatherApi.localDateString()}`);
@@ -269,5 +269,139 @@ describe('to12Hour', () => {
         expect(ForecastData.to12Hour('2026-12-01T00:05')).toBe('12:05 AM');
         expect(ForecastData.to12Hour('2026-12-01T12:30')).toBe('12:30 PM');
         expect(ForecastData.to12Hour(null)).toBeNull();
+    });
+});
+
+describe('precipitation blending', () => {
+    const times = Array.from({ length: 30 }, (_, i) => `2026-12-03T${String(i % 24).padStart(2, '0')}:00`.replace('12-03T0', i >= 24 ? '12-04T0' : '12-03T0'));
+    const hrs = (from, n) => times.slice(from, from + n);
+
+    test('durationHours parses NWS ISO durations', () => {
+        expect(ForecastData.durationHours('PT1H')).toBe(1);
+        expect(ForecastData.durationHours('PT6H')).toBe(6);
+        expect(ForecastData.durationHours('P2DT12H')).toBe(60);
+        expect(ForecastData.durationHours('P1D')).toBe(24);
+    });
+
+    test('nwsWeatherType classifies rain, snow and mixed', () => {
+        expect(ForecastData.nwsWeatherType([{ weather: 'rain' }, { weather: 'fog' }])).toBe('rain');
+        expect(ForecastData.nwsWeatherType([{ weather: 'snow_showers' }])).toBe('snow');
+        expect(ForecastData.nwsWeatherType([{ weather: 'rain' }, { weather: 'snow' }])).toBe('mixed');
+        expect(ForecastData.nwsWeatherType([{ weather: null }])).toBeNull();
+    });
+
+    test('buildPrecipPeriods uses NWS, splits long periods, and fills in with NBM after NWS ends', () => {
+        const nwsPop = [
+            { keys: hrs(0, 1), value: 30 },
+            { keys: hrs(1, 12), value: 0 },
+            { keys: hrs(13, 6), value: 80 }
+        ];
+        const nbm = { time: times, pop: times.map((_, i) => (i < 22 ? 99 : 40)) };
+        const periods = ForecastData.buildPrecipPeriods(times, nwsPop, nbm);
+        expect(periods.map(p => [p.hrs.length, p.V, p.short])).toEqual([
+            [1, 30, true], [6, 0, false], [6, 0, false], [6, 80, false],
+            // the 8-hour NBM run splits 6 + 2; the 2-hour remainder is still part of a block, not hourly data
+            [3, 99, false], [6, 40, false], [2, 40, false]
+        ]);
+    });
+
+    test('hourly source periods use the source value directly', () => {
+        const apple = times.map(() => 40);
+        const out = ForecastData.blendPrecipChance(times, apple, [{ hrs: hrs(0, 1), V: 84, short: true }]);
+        expect(out[0]).toBe(84);
+        expect(out[1]).toBe(40);
+    });
+
+    test("scales Apple's curve so the period peak equals the period value", () => {
+        const apple = times.map(() => 0);
+        [30, 50, 60, 50, 30, 10].forEach((v, i) => { apple[6 + i] = v; });
+        const out = ForecastData.blendPrecipChance(times, apple, [{ hrs: hrs(6, 6), V: 90, short: false }]);
+        expect(out.slice(6, 12)).toEqual([45, 75, 90, 75, 45, 15]);
+    });
+
+    test('blends the scale across period edges instead of jumping', () => {
+        const apple = times.map(() => 60);
+        const out = ForecastData.blendPrecipChance(times, apple, [
+            { hrs: hrs(0, 6), V: 99, short: false },
+            { hrs: hrs(6, 6), V: 45, short: false }
+        ]);
+        const steps = out.slice(1, 11).map((v, i, a) => (i ? Math.abs(v - a[i - 1]) : 0));
+        expect(Math.max(...steps)).toBeLessThan(20);
+        expect(out[2]).toBeGreaterThan(out[9]);
+    });
+
+    test('raises a weak Apple signal only halfway toward the period value', () => {
+        const apple = times.map(() => 0);
+        apple[10] = 15;
+        const out = ForecastData.blendPrecipChance(times, apple, [{ hrs: hrs(6, 6), V: 35, short: false }]);
+        expect(out[10]).toBe(25);
+    });
+
+    test('uses a symmetric hump capped at the period value when Apple shows nothing', () => {
+        const apple = times.map(() => 0);
+        const out = ForecastData.blendPrecipChance(times, apple, [{ hrs: hrs(6, 6), V: 40, short: false }]);
+        const hump = out.slice(6, 12);
+        expect(hump).toEqual([...hump].reverse());
+        expect(Math.max(...hump)).toBeLessThanOrEqual(40);
+        expect(Math.max(...hump)).toBeGreaterThanOrEqual(38);
+    });
+
+    test('shows values under 5% as 0 and keeps Apple values outside every period', () => {
+        const apple = times.map(() => 3);
+        apple[20] = 25;
+        const out = ForecastData.blendPrecipChance(times, apple, [{ hrs: hrs(0, 6), V: 4, short: false }]);
+        expect(out.slice(0, 6)).toEqual([0, 0, 0, 0, 0, 0]);
+        expect(out[20]).toBe(25);
+        expect(out[21]).toBe(0);
+    });
+
+    test('precipTypes prefers NWS, then Apple, then temperature', () => {
+        const t = ['a', 'b', 'c', 'd'];
+        expect(ForecastData.precipTypes(t, { a: 'mixed' }, [null, 'snow', 'rain', null], [40, 40, 20, 30]))
+            .toEqual(['mixed', 'snow', 'rain', 'snow']);
+    });
+
+    test('precipColor returns rain blue, snow purple and mixed blue-purple', () => {
+        expect(ForecastData.precipColor('rain', 0.4)).toBe('rgba(68, 136, 255, 0.4)');
+        expect(ForecastData.precipColor('snow', 1)).toBe('rgba(178, 102, 255, 1)');
+        expect(ForecastData.precipColor('mixed', 1)).toBe('rgba(125, 110, 255, 1)');
+    });
+});
+
+describe('load with NWS/NBM precipitation', () => {
+    function nwsGrid() {
+        // 00:00-05:59 CST on Dec 1 = 06:00Z-11:59Z: one 6-hour period at 90%, snow
+        return {
+            properties: {
+                probabilityOfPrecipitation: { values: [{ validTime: '2026-12-01T06:00:00+00:00/PT6H', value: 90 }] },
+                weather: { values: [{ validTime: '2026-12-01T06:00:00+00:00/PT6H', value: [{ weather: 'snow' }] }] }
+            }
+        };
+    }
+
+    test('scales Apple hourly chance to the NWS period and colors it by NWS type', async () => {
+        fetch.mockImplementation((url) => {
+            if (url.startsWith('https://relay.example')) return okJson(wkBody());
+            if (url.includes('timezone=auto&forecast_days=1')) return okJson({ timezone: 'America/Chicago' });
+            if (url.includes('api.weather.gov/points')) return okJson({ properties: { forecastGridData: 'https://nws/grid' } });
+            if (url === 'https://nws/grid') return okJson(nwsGrid());
+            if (url.includes('models=ncep_nbm_conus')) return Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({}) });
+            return okJson(wu5day());
+        });
+        const data = await ForecastData.load();
+        // wkBody pop is i % 10 → peak 5 in hours 0-5 (<10% = no Apple signal) → symmetric hump up to 90
+        expect(Math.max(...data.probPrecipValues.slice(0, 6))).toBeGreaterThanOrEqual(85);
+        expect(data.precipTypes.slice(0, 6)).toEqual(Array(6).fill('snow'));
+        expect(data.precipTypes[10]).toBe('rain');
+    });
+
+    test("keeps Apple's raw hourly chance when NWS and NBM are both unavailable", async () => {
+        fetch.mockImplementation((url) => {
+            if (url.startsWith('https://relay.example')) return okJson(wkBody());
+            if (url.includes('api.weather.gov') || url.includes('models=ncep_nbm_conus')) return Promise.reject(new Error('offline'));
+            return okJson(wu5day());
+        });
+        const data = await ForecastData.load();
+        expect(data.probPrecipValues).toEqual(wkBody().hourly.map(h => h.pop));
     });
 });

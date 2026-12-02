@@ -12,6 +12,9 @@ const ForecastData = {
     DAYS: 8,
     WK_TTL_MIN: 30,
     WU_TTL_MIN: 60,
+    PRECIP_TTL_MIN: 30,
+
+    PRECIP_COLORS: { rain: [68, 136, 255], snow: [178, 102, 255], mixed: [125, 110, 255] },
 
     // WeatherKit conditionCode → TWC daytime icon code
     WK_TO_TWC_DAY: {
@@ -122,6 +125,7 @@ const ForecastData = {
             isDayValues: hours.map(h => h.isDay),
             windSpeedValues: hours.map(h => h.windMph),
             windDirectionValues: hours.map(h => h.windDir),
+            precipTypeValues: hours.map(h => h.precipType || null),
             dailyTime: days.map(d => d.date),
             dailyMax: days.map(d => d.highF),
             dailyMin: days.map(d => d.lowF),
@@ -258,12 +262,206 @@ const ForecastData = {
             data = await this.fromFallback(geocode);
         }
         this.applyDerivedHighLow(data);
+        if (data.source === 'weatherkit') {
+            await this.applyPrecipBlend(data, geocode);
+        } else {
+            data.precipTypes = this.precipTypes(data.timeValues, null, null, data.tempFValues);
+        }
         try {
             await this.applyWeatherCom(data, geocode);
         } catch (err) {
             console.error('Weather.com 5-day fetch failed → keeping forecast totals/icons', err);
         }
         return data;
+    },
+
+    /* ── Chance of precipitation: Apple's hourly timing, NWS/NBM likelihood ── */
+
+    // "YYYY-MM-DDTHH:00" in tz — the same keys the hourly series uses
+    hourKey(date, tz) {
+        const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+            timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23'
+        }).formatToParts(date).filter(x => x.type !== 'literal').map(x => [x.type, x.value]));
+        return `${p.year}-${p.month}-${p.day}T${p.hour}:00`;
+    },
+
+    // ISO-8601 duration ("PT6H", "P2DT12H") → hours
+    durationHours(iso) {
+        const m = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?)?/.exec(iso || '');
+        return m ? (parseInt(m[1] || 0, 10) * 24 + parseInt(m[2] || 0, 10)) : 0;
+    },
+
+    // NWS weather list for a period → 'rain' | 'snow' | 'mixed' | null
+    nwsWeatherType(list) {
+        const kinds = new Set((list || []).map(w => w && w.weather).filter(Boolean));
+        const snow = ['snow', 'snow_showers', 'blowing_snow', 'sleet', 'freezing_rain', 'freezing_drizzle'].some(k => kinds.has(k));
+        const rain = ['rain', 'rain_showers', 'drizzle', 'thunderstorms'].some(k => kinds.has(k));
+        if (snow && rain) return 'mixed';
+        if (snow) return 'snow';
+        if (rain) return 'rain';
+        return null;
+    },
+
+    /**
+     * NWS gridpoint chance of precipitation and weather type, reduced to a small extract
+     * (the full gridpoint response is ~230 KB).
+     * @returns {{pop: Array<{keys: string[], value: number}>, type: Object<string, string>}}
+     */
+    async loadNwsPrecip(geocode, tz) {
+        return WeatherApi.cachedValue(`nwsPrecip:${geocode}`, this.PRECIP_TTL_MIN, async () => {
+            const [lat, lon] = geocode.split(',').map(s => s.trim());
+            const points = await WeatherApi.cachedFetchJson(`https://api.weather.gov/points/${lat},${lon}`, `nwsPoints:${geocode}`, 7 * 24 * 60);
+            const res = await fetch(points.properties.forecastGridData);
+            if (!res.ok) throw new Error(`NWS gridpoint HTTP ${res.status}`);
+            const grid = (await res.json()).properties;
+            const expand = (validTime) => {
+                const [start, dur] = validTime.split('/');
+                const t0 = Date.parse(start);
+                return Array.from({ length: this.durationHours(dur) }, (_, i) => this.hourKey(new Date(t0 + i * 3600000), tz));
+            };
+            const type = {};
+            for (const v of grid.weather.values) {
+                const kind = this.nwsWeatherType(v.value);
+                if (kind) expand(v.validTime).forEach(k => { type[k] = kind; });
+            }
+            return {
+                pop: grid.probabilityOfPrecipitation.values.map(v => ({ keys: expand(v.validTime), value: v.value ?? 0 })),
+                type
+            };
+        });
+    },
+
+    // NBM (National Blend of Models) hourly chance of precipitation — covers past NWS's ~6.5-day range
+    async loadNbmPop(geocode, tz) {
+        return WeatherApi.cachedValue(`nbmPop:${geocode}`, this.PRECIP_TTL_MIN, async () => {
+            const [lat, lon] = geocode.split(',').map(s => s.trim());
+            const res = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}`
+                + `&hourly=precipitation_probability&models=ncep_nbm_conus&forecast_days=${this.DAYS + 2}&timezone=${encodeURIComponent(tz)}`);
+            if (!res.ok) throw new Error(`NBM HTTP ${res.status}`);
+            const h = (await res.json()).hourly;
+            if (!h || !Array.isArray(h.time)) throw new Error('NBM response is missing hourly data');
+            return { time: h.time, pop: h.precipitation_probability };
+        });
+    },
+
+    /**
+     * Periods of constant chance of precipitation over the chart hours: NWS first, NBM after NWS ends
+     * (or for everything if NWS is unavailable). Periods longer than 6 hours are split into 6-hour pieces.
+     * @returns {Array<{hrs: string[], V: number, short: boolean}>} short = the source is hourly here
+     */
+    buildPrecipPeriods(times, nwsPop, nbm) {
+        const inChart = new Set(times);
+        const periods = [];
+        const covered = new Set();
+        const push = (keys, value, short) => {
+            const hrs = keys.filter(k => inChart.has(k));
+            for (let i = 0; i < hrs.length; i += 6) {
+                periods.push({ hrs: hrs.slice(i, i + 6), V: value, short });
+            }
+            hrs.forEach(k => covered.add(k));
+        };
+
+        let lastNws = null;
+        for (const p of nwsPop || []) {
+            push(p.keys, p.value, p.keys.length <= 2);
+            if (p.keys.length) lastNws = p.keys[p.keys.length - 1];
+        }
+
+        if (nbm) {
+            const nbmByTime = new Map(nbm.time.map((t, i) => [t, nbm.pop[i]]));
+            let run = [];
+            const flush = () => {
+                if (run.length) push(run.map(r => r.t), run[0].v, run.length <= 2);
+                run = [];
+            };
+            for (const t of times) {
+                const v = nbmByTime.get(t);
+                if (covered.has(t) || (lastNws && t <= lastNws) || v == null) { flush(); continue; }
+                if (run.length && run[0].v !== v) flush();
+                run.push({ t, v });
+            }
+            flush();
+        }
+        return periods;
+    },
+
+    /**
+     * Blend Apple's hourly chance (timing) with the NWS/NBM period chance (likelihood):
+     *  - hourly source periods (1-2 h): use the source value
+     *  - otherwise scale Apple's curve so the period's peak equals the period value, blending the
+     *    scale toward the neighboring period's so there are no jumps at period edges
+     *  - weak Apple signal (peak < 20%): raise only halfway toward the period value
+     *  - no Apple signal (peak < 10%): a symmetric hump peaking at the period value
+     *  - anything under 5% is shown as 0; hours outside every period keep Apple's value
+     */
+    blendPrecipChance(times, apple, periods) {
+        const index = new Map(times.map((t, i) => [t, i]));
+        const blocks = periods
+            .map(p => {
+                const ii = p.hrs.map(h => index.get(h)).filter(i => i != null);
+                if (!ii.length) return null;
+                const max = Math.max(...ii.map(i => apple[i] ?? 0));
+                return { ...p, ii, max, center: (ii[0] + ii[ii.length - 1]) / 2 };
+            })
+            .filter(Boolean)
+            .sort((a, b) => a.ii[0] - b.ii[0]);
+
+        for (const b of blocks) {
+            if (b.short || b.max < 10) {
+                b.scale = null;
+                continue;
+            }
+            const target = (b.max < 20 && b.V > b.max) ? (b.max + b.V) / 2 : b.V;
+            b.scale = target / b.max;
+        }
+
+        const out = apple.map(v => v ?? 0);
+        blocks.forEach((b, k) => {
+            const n = b.ii.length;
+            b.ii.forEach((i, j) => {
+                let v;
+                if (b.short) {
+                    v = b.V;
+                } else if (b.scale == null) {
+                    v = b.V * (0.5 + 0.5 * Math.sin(Math.PI * (j + 0.5) / n));
+                } else {
+                    const neighbor = i < b.center ? blocks[k - 1] : blocks[k + 1];
+                    let s = b.scale;
+                    if (neighbor && neighbor.scale != null && neighbor.center !== b.center) {
+                        const f = Math.abs((i - b.center) / (neighbor.center - b.center));
+                        s += (neighbor.scale - s) * f;
+                    }
+                    v = Math.min(100, (apple[i] ?? 0) * s);
+                }
+                out[i] = Math.round(v);
+            });
+        });
+        return out.map(v => (v < 5 ? 0 : v));
+    },
+
+    // Precipitation type per hour: NWS weather → Apple's type → temperature (33°F or below = snow)
+    precipTypes(times, nwsTypes, appleTypes, temps) {
+        const fromApple = { rain: 'rain', hail: 'rain', snow: 'snow', sleet: 'mixed', mixed: 'mixed' };
+        return times.map((t, i) => (nwsTypes && nwsTypes[t])
+            || (appleTypes && fromApple[appleTypes[i]])
+            || (temps && temps[i] != null && temps[i] <= 33 ? 'snow' : 'rain'));
+    },
+
+    precipColor(type, alpha) {
+        const c = this.PRECIP_COLORS[type] || this.PRECIP_COLORS.rain;
+        return `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${alpha})`;
+    },
+
+    async applyPrecipBlend(data, geocode) {
+        const tz = await this.locationTimeZone(geocode);
+        const [nws, nbm] = await Promise.all([
+            this.loadNwsPrecip(geocode, tz).catch(err => { console.warn('NWS precip unavailable', err); return null; }),
+            this.loadNbmPop(geocode, tz).catch(err => { console.warn('NBM precip unavailable', err); return null; })
+        ]);
+        data.precipTypes = this.precipTypes(data.timeValues, nws && nws.type, data.precipTypeValues, data.tempFValues);
+        if (!nws && !nbm) return;  // keep Apple's raw hourly chance
+        const periods = this.buildPrecipPeriods(data.timeValues, nws && nws.pop, nbm);
+        data.probPrecipValues = this.blendPrecipChance(data.timeValues, data.probPrecipValues, periods);
     },
 
     /**

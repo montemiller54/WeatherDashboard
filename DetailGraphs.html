@@ -158,7 +158,7 @@
 
         document.addEventListener('DOMContentLoaded', async function () {
             const forecast = await ForecastData.load();
-            const { timeValues, tempFValues, probPrecipValues, cloudCoverValues, isDayValues, windSpeedValues, windDirectionValues, dailyMax, dailyMin, dailyPrecip, dailyTime, iconCodes } = forecast;
+            const { timeValues, tempFValues, probPrecipValues, precipTypes, cloudCoverValues, isDayValues, windSpeedValues, windDirectionValues, dailyMax, dailyMin, dailyPrecip, dailyTime, iconCodes } = forecast;
             ForecastData.renderAttribution(document.getElementById('chart-attribution'), forecast.attribution);
 
             // Populate day summaries
@@ -225,7 +225,7 @@
                 y: isDayValues[i]
             }));
 
-            // Hourly PoP, cloud cover and wind are plotted unsmoothed
+            // Hourly chance of precip (Apple timing scaled to NWS/NBM likelihood), cloud cover and wind
             const precipDataset = timeValues.map((ts, i) => ({
                 x: ts,
                 y: probPrecipValues[i]
@@ -451,6 +451,11 @@
                             data: precipDataset,
                             borderColor: 'rgba(68, 136, 255, 0.8)',
                             backgroundColor: 'rgba(68, 136, 255, 0.4)',
+                            // Rain blue, snow purple, mixed blue-purple
+                            segment: {
+                                borderColor: c => ForecastData.precipColor(precipTypes[c.p1DataIndex], 0.8),
+                                backgroundColor: c => ForecastData.precipColor(precipTypes[c.p1DataIndex], 0.4)
+                            },
                             borderWidth: 1,
                             fill: true,
                             yAxisID: 'y-axis-percent',

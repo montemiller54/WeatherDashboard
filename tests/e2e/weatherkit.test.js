@@ -70,7 +70,7 @@ const PWS = {
  * Mock config.js, the relay, Weather.com and other APIs.
  * @param {object} opts relayFails: relay returns 502; location: localStorage location to preset
  */
-async function setup(page, { relayFails = false, location = null } = {}) {
+async function setup(page, { relayFails = false, location = null, nws = null } = {}) {
     const calls = { pws: 0, relay: [] };
 
     await page.route('**/config.js', route => route.fulfill({
@@ -130,6 +130,11 @@ async function setup(page, { relayFails = false, location = null } = {}) {
     for (const pattern of ['**/api.weather.gov/**', '**/weather.visualcrossing.com/**', '**/api.rainviewer.com/**']) {
         await page.route(pattern, route => route.abort());
     }
+    // Registered last so they take precedence over the api.weather.gov block above (Playwright runs the newest route first)
+    if (nws) {
+        await page.route('**/api.weather.gov/points/**', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ properties: { forecastGridData: 'https://api.weather.gov/gridpoints/TEST/1,1' } }) }));
+        await page.route('**/api.weather.gov/gridpoints/**', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify(nws) }));
+    }
 
     await page.addInitScript((loc) => {
         localStorage.clear();
@@ -180,6 +185,29 @@ test.describe('WeatherKit charts', () => {
         expect(wind.slice(0, 6)).toEqual([5, 6, 7, 5, 6, 7]);
         await expect(page.locator('.day-summary')).toHaveCount(8);
         await expect(page.locator('#chart-attribution img')).toHaveAttribute('alt', 'Apple Weather');
+    });
+
+    test('scales Apple hourly chance to the NWS period chance and colors snow purple', async ({ page }) => {
+        // NWS: 90% snow from 10:00 to 16:00 local today (Apple shows 50% for 10:00-15:00)
+        const start = new Date(`${localDate()}T10:00:00`).toISOString();
+        await setup(page, {
+            nws: {
+                properties: {
+                    probabilityOfPrecipitation: { values: [{ validTime: `${start}/PT6H`, value: 90 }] },
+                    weather: { values: [{ validTime: `${start}/PT6H`, value: [{ weather: 'snow' }] }] }
+                }
+            }
+        });
+        await page.goto('/MainDashboard.html', { waitUntil: 'domcontentloaded' });
+
+        const pop = await chartData(page, 'myLineChart', 'Chance of Precip');
+        expect(pop.slice(8, 18)).toEqual([0, 0, 90, 90, 90, 90, 90, 90, 0, 0]);
+        const colors = await page.evaluate(() => {
+            const seg = Chart.getChart('myLineChart').data.datasets.find(d => d.label === 'Chance of Precip').segment;
+            return [seg.backgroundColor({ p1DataIndex: 12 }), seg.backgroundColor({ p1DataIndex: 20 })];
+        });
+        expect(colors[0]).toBe('rgba(178, 102, 255, 0.4)');
+        expect(colors[1]).toBe('rgba(68, 136, 255, 0.4)');
     });
 
     test('falls back to Open-Meteo when the relay is down', async ({ page }) => {
